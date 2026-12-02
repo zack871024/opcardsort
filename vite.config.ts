@@ -102,20 +102,28 @@ function attachBridgeEndpoints(
     // 1. Disk-cached Tesseract English traineddata proxy
     if (rawUrl.startsWith('/api/tessdata/')) {
       try {
+        const localPkgFile = path.resolve(
+          process.cwd(),
+          'node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz'
+        );
         const cacheFile = path.join(TESSDATA_CACHE_DIR, 'eng.traineddata.gz');
         let buf: Buffer;
         try {
-          buf = await fs.readFile(cacheFile);
+          buf = await fs.readFile(localPkgFile);
         } catch {
-          const upstream = await fetch(TESSDATA_UPSTREAM);
-          if (!upstream.ok) {
-            res.statusCode = upstream.status;
-            res.end('Failed fetching tessdata');
-            return;
+          try {
+            buf = await fs.readFile(cacheFile);
+          } catch {
+            const upstream = await fetch(TESSDATA_UPSTREAM);
+            if (!upstream.ok) {
+              res.statusCode = upstream.status;
+              res.end('Failed fetching tessdata');
+              return;
+            }
+            buf = Buffer.from(await upstream.arrayBuffer());
+            await fs.mkdir(TESSDATA_CACHE_DIR, { recursive: true });
+            await fs.writeFile(cacheFile, buf).catch(() => {});
           }
-          buf = Buffer.from(await upstream.arrayBuffer());
-          await fs.mkdir(TESSDATA_CACHE_DIR, { recursive: true });
-          await fs.writeFile(cacheFile, buf).catch(() => {});
         }
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');

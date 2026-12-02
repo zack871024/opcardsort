@@ -1,0 +1,32 @@
+services:
+  opcardsort:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: opcardsort
+    restart: unless-stopped
+    ports:
+      # Standard HTTP port (ideal behind Nginx Proxy Manager, Caddy, Traefik, Cloudflare Tunnel, or Tailscale)
+      - "${OPCARDSORT_HTTP_PORT:-8080}:8080"
+      # Direct LAN HTTPS port (so iPhone Safari / Android Chrome allow live phone camera without a reverse proxy)
+      - "${OPCARDSORT_HTTPS_PORT:-8443}:8443"
+    environment:
+      - PORT=8080
+      - HTTPS_PORT=8443
+      - DATA_DIR=/data
+      # Set true to auto-generate a self-signed TLS cert on port 8443 for direct LAN phone camera access:
+      - ENABLE_SELF_SIGNED_HTTPS=${ENABLE_SELF_SIGNED_HTTPS:-true}
+      # Optional: set to your server's LAN IP or hostname so the self-signed SAN cert matches it
+      - PUBLIC_HOST=${PUBLIC_HOST:-localhost}
+      # Optional: when you connect your DIY ESP32/Arduino sorter over USB, set SERIAL_DEV=/dev/ttyUSB0
+      - SERIAL_DEV=${SERIAL_DEV:-}
+    volumes:
+      - opcardsort_data:/data
+    # Uncomment below when attaching a USB microcontroller (ESP32 / Arduino) directly to your Docker host:
+    # devices:
+    #   - "/dev/ttyUSB0:/dev/ttyUSB0"
+    # group_add:
+    #   - dialout
+
+volumes:
+  opcardsort_data:
