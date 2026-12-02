@@ -7,12 +7,8 @@ services:
     restart: unless-stopped
     ports:
       # Standard HTTP port (ideal behind Nginx Proxy Manager, Caddy, Traefik, Cloudflare Tunnel, or Tailscale)
-      - "${OPCARDSORT_HTTP_PORT:-8080}:8080"
-      # Direct LAN HTTPS port (so iPhone Safari / Android Chrome allow live phone camera without a reverse proxy)
-      - "${OPCARDSORT_HTTPS_PORT:-8443}:8443"
+      - 3080:8080
     environment:
-      - PORT=8080
-      - HTTPS_PORT=8443
       - DATA_DIR=/data
       # Set true to auto-generate a self-signed TLS cert on port 8443 for direct LAN phone camera access:
       - ENABLE_SELF_SIGNED_HTTPS=${ENABLE_SELF_SIGNED_HTTPS:-true}
