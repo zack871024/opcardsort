@@ -263,6 +263,47 @@ async function handleRequest(req, res) {
     }
   }
 
+  // 2b. Chaotic Bag Inventory Server Persistence (/data/chaotic-bags.json)
+  if (rawUrl.startsWith('/api/bags')) {
+    const bagsFile = path.join(DATA_DIR, 'chaotic-bags.json');
+    const jsonHeaders = {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+    };
+
+    if (req.method === 'GET') {
+      try {
+        const raw = await fsp.readFile(bagsFile, 'utf8');
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({ ok: true, state: JSON.parse(raw) }));
+      } catch {
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({ ok: true, state: null }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => (body += String(c)));
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          void fsp
+            .mkdir(DATA_DIR, { recursive: true })
+            .then(() => fsp.writeFile(bagsFile, JSON.stringify(parsed)))
+            .catch(() => {});
+          res.writeHead(200, jsonHeaders);
+          res.end(JSON.stringify({ ok: true }));
+        } catch {
+          res.writeHead(400, jsonHeaders);
+          res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }));
+        }
+      });
+      return;
+    }
+  }
+
   // 3. Hardware Status & Route HTTP API
   if (rawUrl.startsWith('/api/hardware/status') && req.method === 'GET') {
     const totalClients = wsServers.reduce((n, w) => n + w.clients.size, 0);

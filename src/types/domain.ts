@@ -99,8 +99,8 @@ export interface RecognitionResult {
   durationMs: number;
 }
 
-// --- M3: Sorting & Session Contracts ---
-export type SortMode = 'set' | 'rarity' | 'color' | 'price';
+// --- M3: Sorting, Chaotic Bags & Session Contracts ---
+export type SortMode = 'set' | 'rarity' | 'color' | 'price' | 'chaotic';
 export type SetSortPreset = 'pinned-sets' | 'release-era' | 'dynamic-auto';
 export type MultiColorPolicy = 'multi-bin' | 'primary-color';
 export type LanguageRoutingRule = 'both-unified' | 'en-only' | 'jp-only' | 'split-by-lang';
@@ -137,6 +137,41 @@ export interface SortConfig {
   priceThresholds: PriceTierThresholds;
   unpricedPolicy: UnpricedPolicy;
   languageRule: LanguageRoutingRule;
+  chaoticTargetBagSize: number;
+}
+
+export interface ChaoticBagItem {
+  itemId: string;
+  slotNumber: number;
+  card: CatalogCard;
+  language: CardLanguage;
+  condition: CardCondition;
+  quantity: number;
+  unitPriceUsd: number;
+  priceExact: boolean;
+  addedAt: number;
+}
+
+export interface ChaoticBag {
+  bagId: string;
+  status: 'open' | 'sealed';
+  targetSize: number;
+  locationNote: string;
+  createdAt: number;
+  sealedAt: number | null;
+  items: ChaoticBagItem[];
+}
+
+export interface ChaoticBagStoreState {
+  bagPrefix: string;
+  nextSequence: number;
+  defaultTargetSize: number;
+  bags: ChaoticBag[];
+}
+
+export interface BagSearchHit {
+  bag: ChaoticBag;
+  item: ChaoticBagItem;
 }
 
 export interface BinDefinition {
@@ -190,6 +225,8 @@ export interface ScannedSessionEntry {
   binNumber: number;
   binKey: string;
   binLabel: string;
+  bagId?: string;
+  bagSlot?: number;
   confidence: number;
   method: RecognitionMethod;
   hardwareStatus: HardwareRouteStatus;

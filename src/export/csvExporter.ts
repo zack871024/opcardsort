@@ -1,4 +1,8 @@
-import type { ScannedSessionEntry, TcgplayerCsvOptions } from '../types/domain.ts';
+import type {
+  ChaoticBag,
+  ScannedSessionEntry,
+  TcgplayerCsvOptions,
+} from '../types/domain.ts';
 import { getCardDisplayName, getCardSetDisplayName } from '../data/catalogRepository.ts';
 
 export const TCGPLAYER_CSV_HEADERS = [
@@ -190,6 +194,62 @@ export function buildStoreManifestCsv(
     ];
 
     lines.push(row.join(','));
+  }
+
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
+export const CHAOTIC_BAGS_CSV_HEADERS = [
+  'Bag ID',
+  'Bag Status',
+  'Storage Location',
+  'Slot Number',
+  'Quantity',
+  'Card Code',
+  'Variant ID',
+  'Variant Label',
+  'Card Name (EN)',
+  'Card Name (JP)',
+  'Set Code',
+  'Rarity',
+  'Colors',
+  'Language',
+  'Condition',
+  'Unit Market Price (USD)',
+  'Total Value (USD)',
+  'Added Timestamp ISO',
+] as const;
+
+export function buildChaoticBagsCsv(bags: readonly ChaoticBag[]): string {
+  const lines: string[] = [CHAOTIC_BAGS_CSV_HEADERS.join(',')];
+
+  for (const bag of bags) {
+    for (const item of bag.items) {
+      if (item.quantity <= 0) continue;
+      const c = item.card;
+      const totalVal = (item.unitPriceUsd * item.quantity).toFixed(2);
+      const row = [
+        formatCsvCell(bag.bagId),
+        formatCsvCell(bag.status.toUpperCase()),
+        formatCsvCell(bag.locationNote),
+        formatCsvCell(item.slotNumber, false),
+        formatCsvCell(item.quantity, false),
+        formatCsvCell(c.code),
+        formatCsvCell(c.id),
+        formatCsvCell(c.variantLabel),
+        formatCsvCell(c.nameEn ?? ''),
+        formatCsvCell(c.nameJp ?? ''),
+        formatCsvCell(c.set),
+        formatCsvCell(c.rarity),
+        formatCsvCell(c.colors.join('/')),
+        formatCsvCell(item.language),
+        formatCsvCell(item.condition),
+        formatCsvCell(item.unitPriceUsd.toFixed(2), false),
+        formatCsvCell(totalVal, false),
+        formatCsvCell(new Date(item.addedAt).toISOString(), false),
+      ];
+      lines.push(row.join(','));
+    }
   }
 
   return `\uFEFF${lines.join('\r\n')}\r\n`;

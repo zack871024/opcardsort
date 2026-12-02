@@ -159,6 +159,9 @@ export function evaluateSortDecision(
           reason = `High-value hit above $${config.priceThresholds.midMaxUsd.toFixed(2)}`;
         }
       }
+    } else if (config.mode === 'chaotic') {
+      chosen = findBinOrFallback(bins, 'chaotic-active-bag');
+      reason = 'Chaotic Sort -> pack sequentially into active numbered bag';
     } else {
       // mode === 'set'
       if (

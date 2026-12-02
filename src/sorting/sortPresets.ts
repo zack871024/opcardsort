@@ -16,6 +16,7 @@ export const DEFAULT_SORT_CONFIG: SortConfig = {
   },
   unpricedPolicy: 'use-estimate',
   languageRule: 'both-unified',
+  chaoticTargetBagSize: 15,
 };
 
 export const CARD_CONDITIONS = [
@@ -210,6 +211,17 @@ export function buildBinDefinitions(
         isOverflow: true,
       });
     }
+  } else if (config.mode === 'chaotic') {
+    const target = Math.max(5, Math.min(100, config.chaoticTargetBagSize || 15));
+    baseBins = [
+      {
+        binKey: 'chaotic-active-bag',
+        label: `Chaotic Pack Bag (~${target} cards)`,
+        shortTag: 'BAG PACK',
+        description: `Scan ${target} cards in any order, pack into a numbered bag, and find later by card code`,
+        accentToken: 'gold',
+      },
+    ];
   } else {
     // mode === 'set'
     const reservedTail =

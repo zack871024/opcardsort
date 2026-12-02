@@ -192,6 +192,44 @@ function attachBridgeEndpoints(
       }
     }
 
+    // 2b. Chaotic Bag Inventory Server Persistence (.cache/chaotic-bags.json)
+    if (rawUrl.startsWith('/api/bags')) {
+      const bagsFile = path.resolve(process.cwd(), '.cache/chaotic-bags.json');
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+
+      if (req.method === 'GET') {
+        try {
+          const raw = await fs.readFile(bagsFile, 'utf8');
+          res.end(JSON.stringify({ ok: true, state: JSON.parse(raw) }));
+        } catch {
+          res.end(JSON.stringify({ ok: true, state: null }));
+        }
+        return;
+      }
+
+      if (req.method === 'POST') {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += String(chunk);
+        });
+        req.on('end', () => {
+          try {
+            const parsed = JSON.parse(body || '{}') as Record<string, unknown>;
+            void fs
+              .mkdir(path.dirname(bagsFile), { recursive: true })
+              .then(() => fs.writeFile(bagsFile, JSON.stringify(parsed)))
+              .catch(() => {});
+            res.end(JSON.stringify({ ok: true }));
+          } catch {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }));
+          }
+        });
+        return;
+      }
+    }
+
     // 3. DIY Hardware HTTP Status & Route Endpoints
     if (rawUrl.startsWith('/api/hardware/status') && req.method === 'GET') {
       res.setHeader('Content-Type', 'application/json');

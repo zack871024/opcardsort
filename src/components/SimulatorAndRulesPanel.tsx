@@ -57,8 +57,8 @@ export function SimulatorAndRulesPanel(props: SimulatorAndRulesPanelProps) {
                 capacity
               </p>
             </div>
-            <div style={{ display: 'flex', gap: 4 }}>
-              {(['rarity', 'set', 'color', 'price'] as const).map((m) => (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+              {(['chaotic', 'rarity', 'set', 'color', 'price'] as const).map((m) => (
                 <button
                   key={m}
                   id={`btn-mode-${m}`}
@@ -66,7 +66,9 @@ export function SimulatorAndRulesPanel(props: SimulatorAndRulesPanelProps) {
                   className={`btn btn-sm${sortConfig.mode === m ? ' btn-brass' : ''}`}
                   onClick={() => props.onUpdateSortConfig({ mode: m })}
                 >
-                  {m.charAt(0).toUpperCase() + m.slice(1)}
+                  {m === 'chaotic'
+                    ? 'Chaotic Bag'
+                    : m.charAt(0).toUpperCase() + m.slice(1)}
                 </button>
               ))}
             </div>
@@ -220,6 +222,7 @@ export function SimulatorAndRulesPanel(props: SimulatorAndRulesPanelProps) {
                   props.onUpdateSortConfig({ mode: e.target.value as SortMode })
                 }
               >
+                <option value="chaotic">Chaotic Sort (10–20 Card Numbered Bags)</option>
                 <option value="rarity">Rarity / Bulk vs. Hits</option>
                 <option value="set">Set / Release</option>
                 <option value="color">Color (Deck / Box)</option>

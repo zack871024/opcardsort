@@ -4,6 +4,7 @@ import {
   Layers,
   ListChecks,
   Moon,
+  Package,
   ScanLine,
   SlidersHorizontal,
   Sun,
@@ -15,6 +16,7 @@ import type {
   CardLanguage,
   CatalogCard,
   CatalogIndex,
+  ChaoticBagStoreState,
   HardwareConnectionState,
   HardwareTelemetryEvent,
   HardwareTransportKind,
@@ -26,16 +28,29 @@ import type {
 import { loadCatalogIndex } from './data/catalogRepository.ts';
 import { getSharedOcrWorker } from './recognition/index.ts';
 import {
+  addCardToOpenBag,
   computeVirtualBins,
   createNewSessionId,
+  deleteChaoticBag,
   deriveDynamicSetOrder,
   evaluateSortDecision,
+  fetchServerChaoticBagState,
+  getBagCardCount,
+  getOpenChaoticBag,
+  loadLocalChaoticBagState,
   loadPersistedEntries,
   loadPersistedSessionId,
   loadPersistedSortConfig,
+  pickCardFromBag,
+  pushServerChaoticBagState,
+  removeBagSlotItem,
+  saveLocalChaoticBagState,
   savePersistedEntries,
   savePersistedSessionId,
   savePersistedSortConfig,
+  sealActiveBagAndOpenNext,
+  updateOpenBagLastItem,
+  updateOpenBagMetadata,
 } from './sorting/index.ts';
 import {
   HardwareController,
@@ -43,15 +58,23 @@ import {
   transportToRouteStatus,
 } from './hardware/index.ts';
 import {
+  buildChaoticBagsCsv,
   buildStoreManifestCsv,
   buildTcgplayerCsv,
   triggerCsvDownload,
 } from './export/index.ts';
 import { ScannerPanel } from './components/ScannerPanel.tsx';
 import { SimulatorAndRulesPanel } from './components/SimulatorAndRulesPanel.tsx';
+import { ChaoticBagsPanel } from './components/ChaoticBagsPanel.tsx';
 import { InventoryAndHardwarePanel } from './components/InventoryAndHardwarePanel.tsx';
 
-type MobileWorkspaceTab = 'scanner' | 'bins' | 'rules' | 'inventory' | 'hardware';
+type MobileWorkspaceTab =
+  | 'scanner'
+  | 'bags'
+  | 'bins'
+  | 'rules'
+  | 'inventory'
+  | 'hardware';
 
 let sharedAudioCtx: AudioContext | null = null;
 function playSortTone(isHighValueHit: boolean): void {
@@ -96,6 +119,9 @@ export default function App() {
   const [sortConfig, setSortConfig] = useState<SortConfig>(() =>
     loadPersistedSortConfig()
   );
+  const [bagStore, setBagStore] = useState<ChaoticBagStoreState>(() =>
+    loadLocalChaoticBagState(15)
+  );
   const [sessionId, setSessionId] = useState<string>(() =>
     loadPersistedSessionId()
   );
@@ -116,6 +142,7 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<HardwareTelemetryEvent[]>([]);
 
   const hwControllerRef = useRef<HardwareController | null>(null);
+  const serverHydratedRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -137,8 +164,20 @@ export default function App() {
     getSharedOcrWorker()
       .then(() => setOcrReady(true))
       .catch(() => {
-        // Still allow manual & fallback usage if worker init fails in restricted env
         setOcrReady(true);
+      });
+
+    // Hydrate Chaotic Bags from Docker/Vite server so phone + desktop share bag inventory
+    fetchServerChaoticBagState()
+      .then((remoteState) => {
+        if (remoteState) {
+          setBagStore(remoteState);
+          saveLocalChaoticBagState(remoteState);
+        }
+        serverHydratedRef.current = true;
+      })
+      .catch(() => {
+        serverHydratedRef.current = true;
       });
 
     const controller = new HardwareController();
@@ -155,6 +194,20 @@ export default function App() {
     };
   }, []);
 
+  const commitBagStore = useCallback(
+    (updater: (prev: ChaoticBagStoreState) => ChaoticBagStoreState) => {
+      setBagStore((prev) => {
+        const next = updater(prev);
+        saveLocalChaoticBagState(next);
+        if (serverHydratedRef.current) {
+          void pushServerChaoticBagState(next);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
   useEffect(() => {
     savePersistedSortConfig(sortConfig);
   }, [sortConfig]);
@@ -166,6 +219,11 @@ export default function App() {
   useEffect(() => {
     savePersistedSessionId(sessionId);
   }, [sessionId]);
+
+  const openChaoticBag = useMemo(
+    () => getOpenChaoticBag(bagStore),
+    [bagStore]
+  );
 
   const virtualBins = useMemo(
     () => computeVirtualBins(sortConfig, entries),
@@ -192,7 +250,6 @@ export default function App() {
         },
       };
 
-      // Re-evaluate existing session entries against the updated sorting rules
       setEntries((prevEntries) => {
         const dynSets = deriveDynamicSetOrder(prevEntries);
         return prevEntries.map((entry) => {
@@ -207,7 +264,10 @@ export default function App() {
             sortMode: next.mode,
             binNumber: decision.binNumber,
             binKey: decision.binKey,
-            binLabel: decision.binLabel,
+            binLabel:
+              next.mode === 'chaotic' && entry.bagId
+                ? `${entry.bagId} · Slot #${entry.bagSlot ?? 1}`
+                : decision.binLabel,
             unitPriceUsd: decision.unitPriceUsd,
             priceExact: decision.priceExact,
           };
@@ -238,11 +298,31 @@ export default function App() {
 
       setCurrentDiverterBin(decision.binNumber);
 
+      let assignedBagId: string | undefined;
+      let assignedBagSlot: number | undefined;
+      let effectiveBinLabel = decision.binLabel;
+
+      if (sortConfig.mode === 'chaotic' && decision.binKey !== 'lang-quarantine') {
+        const bagAdd = addCardToOpenBag(bagStore, {
+          card: result.matchedCard,
+          language: result.detectedLanguage,
+          condition: 'Near Mint',
+          unitPriceUsd: decision.unitPriceUsd,
+          priceExact: decision.priceExact,
+        });
+        assignedBagId = bagAdd.bagId;
+        assignedBagSlot = bagAdd.slotNumber;
+        effectiveBinLabel = `${bagAdd.bagId} · Slot #${bagAdd.slotNumber}`;
+        saveLocalChaoticBagState(bagAdd.nextState);
+        void pushServerChaoticBagState(bagAdd.nextState);
+        setBagStore(bagAdd.nextState);
+      }
+
       let hwStatus = transportToRouteStatus(hardwareKind, true);
       if (hwControllerRef.current) {
         const ack = await hwControllerRef.current.routeCard({
           bin: decision.binNumber,
-          binLabel: decision.binLabel,
+          binLabel: effectiveBinLabel,
           cardId: result.matchedCard.id,
           cardCode: result.matchedCard.code,
         });
@@ -266,7 +346,9 @@ export default function App() {
         priceExact: decision.priceExact,
         binNumber: decision.binNumber,
         binKey: decision.binKey,
-        binLabel: decision.binLabel,
+        binLabel: effectiveBinLabel,
+        bagId: assignedBagId,
+        bagSlot: assignedBagSlot,
         confidence: result.combinedConfidence,
         method: result.method,
         hardwareStatus: hwStatus,
@@ -280,7 +362,15 @@ export default function App() {
         );
       }
     },
-    [entries, virtualBins, sortConfig, hardwareKind, sessionId, soundEnabled]
+    [
+      entries,
+      virtualBins,
+      sortConfig,
+      bagStore,
+      hardwareKind,
+      sessionId,
+      soundEnabled,
+    ]
   );
 
   const handleSelectVariantOverride = useCallback(
@@ -303,11 +393,29 @@ export default function App() {
 
       setCurrentDiverterBin(decision.binNumber);
 
+      if (latestEntry.bagId && latestEntry.bagSlot !== undefined) {
+        const bagId = latestEntry.bagId;
+        const bagSlot = latestEntry.bagSlot;
+        commitBagStore((prev) =>
+          updateOpenBagLastItem(prev, bagId, bagSlot, {
+            card: variantCard,
+            language: resolvedLang,
+            unitPriceUsd: decision.unitPriceUsd,
+            priceExact: decision.priceExact,
+          })
+        );
+      }
+
+      const effectiveLabel =
+        latestEntry.bagId && latestEntry.bagSlot !== undefined
+          ? `${latestEntry.bagId} · Slot #${latestEntry.bagSlot}`
+          : decision.binLabel;
+
       let hwStatus = latestEntry.hardwareStatus;
       if (hwControllerRef.current) {
         const ack = await hwControllerRef.current.routeCard({
           bin: decision.binNumber,
-          binLabel: decision.binLabel,
+          binLabel: effectiveLabel,
           cardId: variantCard.id,
           cardCode: variantCard.code,
         });
@@ -325,7 +433,7 @@ export default function App() {
                 priceExact: decision.priceExact,
                 binNumber: decision.binNumber,
                 binKey: decision.binKey,
-                binLabel: decision.binLabel,
+                binLabel: effectiveLabel,
                 hardwareStatus: hwStatus,
               }
             : e
@@ -343,7 +451,7 @@ export default function App() {
           : null
       );
     },
-    [latestEntry, entries, sortConfig]
+    [latestEntry, entries, sortConfig, commitBagStore]
   );
 
   const handleSwitchEntryLanguage = useCallback(
@@ -357,6 +465,18 @@ export default function App() {
         dynSets
       );
       setCurrentDiverterBin(decision.binNumber);
+
+      if (latestEntry.bagId && latestEntry.bagSlot !== undefined) {
+        const bagId = latestEntry.bagId;
+        const bagSlot = latestEntry.bagSlot;
+        commitBagStore((prev) =>
+          updateOpenBagLastItem(prev, bagId, bagSlot, {
+            language: lang,
+            unitPriceUsd: decision.unitPriceUsd,
+            priceExact: decision.priceExact,
+          })
+        );
+      }
 
       if (hwControllerRef.current && decision.binNumber !== latestEntry.binNumber) {
         await hwControllerRef.current.routeCard({
@@ -377,20 +497,73 @@ export default function App() {
                 priceExact: decision.priceExact,
                 binNumber: decision.binNumber,
                 binKey: decision.binKey,
-                binLabel: decision.binLabel,
+                binLabel:
+                  e.bagId && e.bagSlot !== undefined
+                    ? `${e.bagId} · Slot #${e.bagSlot}`
+                    : decision.binLabel,
               }
             : e
         )
       );
     },
-    [latestEntry, entries, sortConfig]
+    [latestEntry, entries, sortConfig, commitBagStore]
   );
 
   const handleUndoLastScan = useCallback(() => {
     if (!latestEntry) return;
+    if (latestEntry.bagId && latestEntry.bagSlot !== undefined) {
+      const bagId = latestEntry.bagId;
+      const bagSlot = latestEntry.bagSlot;
+      commitBagStore((prev) => removeBagSlotItem(prev, bagId, bagSlot));
+    }
     setEntries((prev) => prev.filter((e) => e.entryId !== latestEntry.entryId));
     setActiveRecognition(null);
-  }, [latestEntry]);
+  }, [latestEntry, commitBagStore]);
+
+  const handleSealActiveBag = useCallback(() => {
+    commitBagStore((prev) => sealActiveBagAndOpenNext(prev).nextState);
+    if (soundEnabled) {
+      playSortTone(true);
+    }
+  }, [commitBagStore, soundEnabled]);
+
+  const handleUpdateOpenBagMeta = useCallback(
+    (updates: {
+      bagId?: string;
+      locationNote?: string;
+      targetSize?: number;
+      bagPrefix?: string;
+    }) => {
+      if (updates.targetSize !== undefined) {
+        setSortConfig((prev) => ({
+          ...prev,
+          chaoticTargetBagSize: updates.targetSize ?? prev.chaoticTargetBagSize,
+        }));
+      }
+      commitBagStore((prev) => updateOpenBagMetadata(prev, updates));
+    },
+    [commitBagStore]
+  );
+
+  const handlePickCardFromBag = useCallback(
+    (bagId: string, itemId: string) => {
+      commitBagStore((prev) => pickCardFromBag(prev, bagId, itemId, 1));
+    },
+    [commitBagStore]
+  );
+
+  const handleDeleteBag = useCallback(
+    (bagId: string) => {
+      commitBagStore((prev) => deleteChaoticBag(prev, bagId));
+    },
+    [commitBagStore]
+  );
+
+  const handleExportBagsCsv = useCallback(() => {
+    const csv = buildChaoticBagsCsv(bagStore.bags);
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    triggerCsvDownload(csv, `opcardsort-chaotic-bags-${stamp}.csv`);
+  }, [bagStore.bags]);
 
   const handleRerouteLastScan = useCallback(
     async (targetBinNumber: number) => {
@@ -480,7 +653,7 @@ export default function App() {
       }
       if (hwControllerRef.current) {
         void hwControllerRef.current
-          .setTransport(kind, kind === 'virtual' ? undefined : undefined)
+          .setTransport(kind, undefined)
           .then(() => {
             if (hwControllerRef.current) {
               setHardwareState(hwControllerRef.current.getState());
@@ -512,6 +685,11 @@ export default function App() {
     }
   }, [hardwareState, hardwareKind, hardwareEndpoint]);
 
+  const totalBaggedCards = useMemo(
+    () => bagStore.bags.reduce((sum, b) => sum + getBagCardCount(b), 0),
+    [bagStore.bags]
+  );
+
   if (catalogError) {
     return (
       <main style={{ padding: 32, textAlign: 'center' }}>
@@ -533,7 +711,7 @@ export default function App() {
           <div className="brand-titles">
             <h1 id="app-title">OPCardSort</h1>
             <p className="brand-subtitle">
-              One Piece TCG Optical Scanner &amp; Store Sorter
+              One Piece TCG Optical Scanner, Chaotic Bag Indexer &amp; Store Sorter
             </p>
           </div>
         </div>
@@ -581,6 +759,8 @@ export default function App() {
           <ScannerPanel
             catalog={catalog}
             ocrReady={ocrReady}
+            sortMode={sortConfig.mode}
+            openChaoticBag={openChaoticBag}
             languageHint={languageHint}
             onLanguageHintChange={setLanguageHint}
             activeRecognition={activeRecognition}
@@ -591,21 +771,44 @@ export default function App() {
             onSwitchEntryLanguage={handleSwitchEntryLanguage}
             onUndoLastScan={handleUndoLastScan}
             onRerouteLastScan={handleRerouteLastScan}
+            onSealCurrentBag={handleSealActiveBag}
           />
         )}
 
-        {/* Column 2: Virtual Chute Simulator & Sort Rules */}
-        {(isDesktop || mobileTab === 'bins' || mobileTab === 'rules') && (
-          <SimulatorAndRulesPanel
-            sortConfig={sortConfig}
-            bins={virtualBins}
-            entries={entries}
-            currentDiverterBin={currentDiverterBin}
-            showBinsSection={isDesktop || mobileTab === 'bins'}
-            showRulesSection={isDesktop || mobileTab === 'rules'}
-            onUpdateSortConfig={handleUpdateSortConfig}
-            onClearBin={handleClearBin}
-          />
+        {/* Column 2: Chaotic Bags + Virtual Chute Simulator + Sort Rules */}
+        {(isDesktop ||
+          mobileTab === 'bags' ||
+          mobileTab === 'bins' ||
+          mobileTab === 'rules') && (
+          <div className="workbench-col">
+            {(isDesktop || mobileTab === 'bags') && (
+              <ChaoticBagsPanel
+                bagStore={bagStore}
+                isChaoticModeActive={sortConfig.mode === 'chaotic'}
+                onActivateChaoticMode={() =>
+                  handleUpdateSortConfig({ mode: 'chaotic' })
+                }
+                onUpdateOpenBagMeta={handleUpdateOpenBagMeta}
+                onSealActiveBag={handleSealActiveBag}
+                onPickCardFromBag={handlePickCardFromBag}
+                onDeleteBag={handleDeleteBag}
+                onExportBagsCsv={handleExportBagsCsv}
+              />
+            )}
+
+            {(isDesktop || mobileTab === 'bins' || mobileTab === 'rules') && (
+              <SimulatorAndRulesPanel
+                sortConfig={sortConfig}
+                bins={virtualBins}
+                entries={entries}
+                currentDiverterBin={currentDiverterBin}
+                showBinsSection={isDesktop || mobileTab === 'bins'}
+                showRulesSection={isDesktop || mobileTab === 'rules'}
+                onUpdateSortConfig={handleUpdateSortConfig}
+                onClearBin={handleClearBin}
+              />
+            )}
+          </div>
         )}
 
         {/* Column 3: Session Inventory, CSV Export & DIY Hardware */}
@@ -653,6 +856,15 @@ export default function App() {
           <span>Scanner</span>
         </button>
         <button
+          id="nav-tab-bags"
+          type="button"
+          className={mobileTab === 'bags' ? 'is-active' : ''}
+          onClick={() => setMobileTab('bags')}
+        >
+          <Package size={17} />
+          <span>Bags ({totalBaggedCards})</span>
+        </button>
+        <button
           id="nav-tab-bins"
           type="button"
           className={mobileTab === 'bins' ? 'is-active' : ''}
@@ -686,7 +898,7 @@ export default function App() {
           onClick={() => setMobileTab('hardware')}
         >
           <Cpu size={17} />
-          <span>Hardware</span>
+          <span>HW</span>
         </button>
       </nav>
     </div>

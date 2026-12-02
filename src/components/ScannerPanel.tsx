@@ -3,10 +3,13 @@ import {
   Camera,
   CameraOff,
   Flashlight,
+  PackageCheck,
   Play,
   ScanLine,
   Search,
+  ShieldCheck,
   Sparkles,
+  Timer,
   Undo2,
   Upload,
 } from 'lucide-react';
@@ -14,9 +17,11 @@ import type {
   CardLanguage,
   CatalogCard,
   CatalogIndex,
+  ChaoticBag,
   LanguageHint,
   RecognitionResult,
   ScannedSessionEntry,
+  SortMode,
   VirtualBinState,
 } from '../types/domain.ts';
 import {
@@ -32,10 +37,15 @@ import {
   normalizeUploadedImageToCardCanvas,
   recognizeCardCanvas,
 } from '../recognition/index.ts';
+import { getBagCardCount } from '../sorting/index.ts';
+
+const SCAN_DELAY_STORAGE_KEY = 'opcardsort.scanDelayMs.v1';
 
 export interface ScannerPanelProps {
   catalog: CatalogIndex | null;
   ocrReady: boolean;
+  sortMode: SortMode;
+  openChaoticBag: ChaoticBag;
   languageHint: LanguageHint;
   onLanguageHintChange: (hint: LanguageHint) => void;
   activeRecognition: RecognitionResult | null;
@@ -46,12 +56,46 @@ export interface ScannerPanelProps {
   onSwitchEntryLanguage: (lang: CardLanguage) => Promise<void>;
   onUndoLastScan: () => void;
   onRerouteLastScan: (targetBinNumber: number) => Promise<void>;
+  onSealCurrentBag: () => void;
+}
+
+const SIG_W = 36;
+const SIG_H = 50;
+
+/**
+ * Downsamples a card canvas into a tiny 36x50 luminance array to measure
+ * frame-to-frame hand/card motion and detect physical card swaps.
+ */
+function computeFrameSignature(cardCanvas: HTMLCanvasElement): Uint8Array {
+  const tiny = document.createElement('canvas');
+  tiny.width = SIG_W;
+  tiny.height = SIG_H;
+  const ctx = tiny.getContext('2d', { willReadFrequently: true });
+  const sig = new Uint8Array(SIG_W * SIG_H);
+  if (!ctx) return sig;
+  ctx.drawImage(cardCanvas, 0, 0, SIG_W, SIG_H);
+  const data = ctx.getImageData(0, 0, SIG_W, SIG_H).data;
+  for (let i = 0, j = 0; i < data.length; i += 4, j++) {
+    sig[j] = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+  }
+  return sig;
+}
+
+function computeSignatureDelta(a: Uint8Array, b: Uint8Array): number {
+  if (a.length !== b.length || a.length === 0) return 255;
+  let diffSum = 0;
+  for (let i = 0; i < a.length; i++) {
+    diffSum += Math.abs(a[i] - b[i]);
+  }
+  return diffSum / a.length;
 }
 
 export function ScannerPanel(props: ScannerPanelProps) {
   const {
     catalog,
     ocrReady,
+    sortMode,
+    openChaoticBag,
     languageHint,
     activeRecognition,
     latestEntry,
@@ -61,7 +105,16 @@ export function ScannerPanel(props: ScannerPanelProps) {
   const [cameraActive, setCameraActive] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
-  const [autoScan, setAutoScan] = useState(true);
+  const [scanDelayMs, setScanDelayMs] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SCAN_DELAY_STORAGE_KEY));
+      return Number.isFinite(saved) && saved >= 0 ? saved : 2500;
+    } catch {
+      return 2500;
+    }
+  });
+  const [twoFrameConsensus, setTwoFrameConsensus] = useState(true);
+  const [settleProgressPct, setSettleProgressPct] = useState(0);
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState(
     'Ready — start phone camera, upload a card photo, or run the 12-card Sample Deck'
@@ -85,7 +138,16 @@ export function ScannerPanel(props: ScannerPanelProps) {
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const reticleRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const lastScannedCodeRef = useRef<string | null>(null);
+  const lockedCardSignatureRef = useRef<Uint8Array | null>(null);
+  const cooldownUntilRef = useRef<number>(0);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SCAN_DELAY_STORAGE_KEY, String(scanDelayMs));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [scanDelayMs]);
 
   useEffect(() => {
     return () => {
@@ -118,6 +180,7 @@ export function ScannerPanel(props: ScannerPanelProps) {
       setCameraActive(false);
       setTorchOn(false);
       setTorchSupported(false);
+      setSettleProgressPct(0);
       setStatusMessage('Camera stopped');
       return;
     }
@@ -126,7 +189,7 @@ export function ScannerPanel(props: ScannerPanelProps) {
       setStatusMessage(
         window.isSecureContext
           ? 'Browser camera API not supported — use Upload Photo or Sample Deck'
-          : 'Live camera requires HTTPS or localhost — use Upload Photo on LAN HTTP'
+          : 'Live camera requires HTTPS (port :8443) — use Upload Photo on plain HTTP'
       );
       return;
     }
@@ -150,8 +213,14 @@ export function ScannerPanel(props: ScannerPanelProps) {
         const caps = track.getCapabilities() as Record<string, unknown>;
         setTorchSupported(Boolean(caps.torch));
       }
+      lockedCardSignatureRef.current = null;
+      cooldownUntilRef.current = 0;
       setCameraActive(true);
-      setStatusMessage('Align One Piece card inside frame — code bottom-right');
+      setStatusMessage(
+        scanDelayMs === 0
+          ? 'Manual mode — align card and tap Scan Card'
+          : `Hold card steady for ${(scanDelayMs / 1000).toFixed(1)}s to lock focus & scan`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setStatusMessage(`Camera unavailable (${msg}) — use Upload Photo or Sample Deck`);
@@ -195,39 +264,70 @@ export function ScannerPanel(props: ScannerPanelProps) {
 
   const runCanvasRecognition = async (
     cardCanvas: HTMLCanvasElement,
-    isAutoLoop = false,
+    isLiveAuto = false,
     overrideHint?: LanguageHint
   ) => {
     if (!catalog || busy) return;
     setBusy(true);
-    if (!isAutoLoop) {
+    if (!isLiveAuto) {
       drawPreviewSnapshot(cardCanvas);
       setStatusMessage('Running on-device OCR + parallel artwork matcher…');
+    } else {
+      setStatusMessage('Card steady — verifying card code…');
     }
+
     try {
-      const res = await recognizeCardCanvas(
+      const firstPass = await recognizeCardCanvas(
         cardCanvas,
         catalog,
         overrideHint ?? languageHint
       );
-      if (!res) {
-        if (!isAutoLoop) {
+
+      if (!firstPass) {
+        if (!isLiveAuto) {
           setStatusMessage(
             'Card code not detected — align bottom-right code or pick manually below'
           );
+        } else {
+          setStatusMessage('Code unclear — hold card flat & avoid sleeve glare…');
         }
-        lastScannedCodeRef.current = null;
         return;
       }
-      if (isAutoLoop && lastScannedCodeRef.current === res.matchedCard.id) {
-        return;
+
+      let finalResult = firstPass;
+
+      // Two-frame consensus check on live camera auto-scans for high accuracy
+      if (isLiveAuto && twoFrameConsensus && cameraActive) {
+        await new Promise<void>((r) => window.setTimeout(r, 240));
+        const confirmFrame = captureLiveVideoToCanvas();
+        if (confirmFrame) {
+          const secondPass = await recognizeCardCanvas(
+            confirmFrame,
+            catalog,
+            overrideHint ?? languageHint
+          );
+          if (!secondPass || secondPass.normalizedCode !== firstPass.normalizedCode) {
+            setStatusMessage(
+              'Focus shifting (frames disagreed) — holding for clean read…'
+            );
+            return;
+          }
+          if (secondPass.combinedConfidence >= firstPass.combinedConfidence) {
+            finalResult = secondPass;
+          }
+        }
       }
-      lastScannedCodeRef.current = res.matchedCard.id;
-      await props.onRecognitionComplete(res);
+
+      lockedCardSignatureRef.current = computeFrameSignature(cardCanvas);
+      const postCooldown = Math.max(2200, scanDelayMs);
+      cooldownUntilRef.current = Date.now() + postCooldown;
+      setSettleProgressPct(0);
+
+      await props.onRecognitionComplete(finalResult);
       setStatusMessage(
-        `Matched ${res.matchedCard.id} (${res.durationMs}ms · ${Math.round(
-          res.combinedConfidence * 100
-        )}% conf)`
+        `Locked ${finalResult.matchedCard.id} (${Math.round(
+          finalResult.combinedConfidence * 100
+        )}% conf) — swap next card`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -237,30 +337,102 @@ export function ScannerPanel(props: ScannerPanelProps) {
     }
   };
 
-  // Auto-scan background cadence while live camera is open
+  // Motion-stabilized + delayed Auto-Scan state machine
   useEffect(() => {
-    if (!cameraActive || !autoScan || !catalog || !ocrReady) return;
+    if (!cameraActive || scanDelayMs === 0 || !catalog || !ocrReady) {
+      return;
+    }
+
     let cancelled = false;
     let timerId: number | undefined;
+    let prevSig: Uint8Array | null = null;
+    let steadySince: number | null = null;
+    let cardSwappedSinceLastLock = lockedCardSignatureRef.current === null;
 
-    const step = async () => {
+    const tickIntervalMs = 220;
+
+    const poll = async () => {
       if (cancelled) return;
-      const frame = captureLiveVideoToCanvas();
-      if (frame) {
-        await runCanvasRecognition(frame, true);
+      const now = Date.now();
+
+      // 1. Respect post-scan cooldown so user has plenty of time to pull card out
+      if (now < cooldownUntilRef.current) {
+        const remainSec = ((cooldownUntilRef.current - now) / 1000).toFixed(1);
+        setSettleProgressPct(0);
+        setStatusMessage(`Sorted! Swap next card (${remainSec}s cooldown)…`);
+        timerId = window.setTimeout(() => void poll(), tickIntervalMs);
+        return;
       }
+
+      const frame = captureLiveVideoToCanvas();
+      if (!frame || busy) {
+        timerId = window.setTimeout(() => void poll(), tickIntervalMs);
+        return;
+      }
+
+      const sig = computeFrameSignature(frame);
+
+      // 2. Require visible change from the previously scanned card so we never double-scan
+      if (!cardSwappedSinceLastLock && lockedCardSignatureRef.current) {
+        const swapDelta = computeSignatureDelta(sig, lockedCardSignatureRef.current);
+        if (swapDelta > 13) {
+          cardSwappedSinceLastLock = true;
+          steadySince = null;
+        } else {
+          setSettleProgressPct(0);
+          setStatusMessage('Same card in frame — place next card to continue');
+          prevSig = sig;
+          timerId = window.setTimeout(() => void poll(), tickIntervalMs);
+          return;
+        }
+      }
+
+      // 3. Check motion stability against previous 220ms sample
+      const motionDelta = prevSig ? computeSignatureDelta(sig, prevSig) : 0;
+      prevSig = sig;
+
+      if (motionDelta > 11) {
+        // Hand or card is still moving — reset settle timer
+        steadySince = null;
+        setSettleProgressPct(0);
+        setStatusMessage('Motion detected — hold card steady to focus…');
+        timerId = window.setTimeout(() => void poll(), tickIntervalMs);
+        return;
+      }
+
+      if (steadySince === null) {
+        steadySince = now;
+      }
+
+      const elapsedSteady = now - steadySince;
+      const pct = Math.min(100, Math.round((elapsedSteady / scanDelayMs) * 100));
+      setSettleProgressPct(pct);
+
+      if (elapsedSteady < scanDelayMs) {
+        const leftSec = Math.max(0.1, (scanDelayMs - elapsedSteady) / 1000).toFixed(1);
+        setStatusMessage(`Focusing steady card… scanning in ${leftSec}s`);
+        timerId = window.setTimeout(() => void poll(), tickIntervalMs);
+        return;
+      }
+
+      // 4. Card has been completely steady for scanDelayMs — run recognition!
+      steadySince = null;
+      setSettleProgressPct(100);
+      await runCanvasRecognition(frame, true);
+      cardSwappedSinceLastLock = lockedCardSignatureRef.current === null;
+
       if (!cancelled) {
-        timerId = window.setTimeout(() => void step(), 700);
+        timerId = window.setTimeout(() => void poll(), tickIntervalMs);
       }
     };
 
-    timerId = window.setTimeout(() => void step(), 750);
+    timerId = window.setTimeout(() => void poll(), 350);
     return () => {
       cancelled = true;
       if (timerId !== undefined) window.clearTimeout(timerId);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cameraActive, autoScan, catalog, ocrReady, languageHint]);
+  }, [cameraActive, scanDelayMs, twoFrameConsensus, catalog, ocrReady, languageHint, busy]);
 
   const handleFileUpload = async (file: File | undefined) => {
     if (!file || !catalog) return;
@@ -273,7 +445,7 @@ export function ScannerPanel(props: ScannerPanelProps) {
         img.src = objectUrl;
       });
       const cardCanvas = normalizeUploadedImageToCardCanvas(img);
-      lastScannedCodeRef.current = null;
+      lockedCardSignatureRef.current = null;
       await runCanvasRecognition(cardCanvas, false);
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Upload scan failed');
@@ -289,7 +461,7 @@ export function ScannerPanel(props: ScannerPanelProps) {
 
     if (sample.cardId === 'DON') {
       const donCanvas = renderSyntheticDonCanvas();
-      lastScannedCodeRef.current = null;
+      lockedCardSignatureRef.current = null;
       await runCanvasRecognition(donCanvas, false, sample.language);
       return;
     }
@@ -316,7 +488,7 @@ export function ScannerPanel(props: ScannerPanelProps) {
       });
       const cardCanvas = normalizeUploadedImageToCardCanvas(img);
       setBusy(false);
-      lastScannedCodeRef.current = null;
+      lockedCardSignatureRef.current = null;
       const effectiveHint: LanguageHint =
         languageHint === 'AUTO' ? sample.language : languageHint;
       await runCanvasRecognition(cardCanvas, false, effectiveHint);
@@ -341,6 +513,8 @@ export function ScannerPanel(props: ScannerPanelProps) {
     ? getProxiedCardImageUrl(matchedCard, activeLang)
     : null;
   const candidateScores = activeRecognition?.candidates ?? [];
+  const openBagCount = getBagCardCount(openChaoticBag);
+  const openBagReachedTarget = openBagCount >= openChaoticBag.targetSize;
 
   return (
     <div className="workbench-col">
@@ -348,7 +522,7 @@ export function ScannerPanel(props: ScannerPanelProps) {
         <div className="panel-header">
           <div className="panel-title-group">
             <h2>Optical Scanner</h2>
-            <p>63×88mm alignment · On-device OCR + Parallel Art Hash</p>
+            <p>Motion-stabilized focus delay · 2-frame OCR verification</p>
           </div>
           <select
             id="select-scan-language"
@@ -381,8 +555,8 @@ export function ScannerPanel(props: ScannerPanelProps) {
               <ScanLine size={32} />
               <strong>Point phone camera or test a sample card</strong>
               <span style={{ fontSize: 12 }}>
-                Reads printed code (e.g. OP01-120) &amp; compares artwork on-device
-                to distinguish Base, Alt-Art &amp; Manga Parallels.
+                Waits for card to hold steady before reading printed code &amp;
+                matching Base / Alt-Art / Manga artwork.
               </span>
             </div>
           )}
@@ -390,15 +564,51 @@ export function ScannerPanel(props: ScannerPanelProps) {
           <div
             ref={reticleRef}
             className={`card-reticle${
-              busy ? ' is-scanning' : latestEntry ? ' is-matched' : ''
+              busy || settleProgressPct > 0
+                ? ' is-scanning'
+                : latestEntry
+                  ? ' is-matched'
+                  : ''
             }`}
             aria-hidden="true"
           >
             <div className="reticle-roi-box">OP##-###</div>
           </div>
 
+          {/* Visual Settle Delay Progress Bar */}
+          {cameraActive && settleProgressPct > 0 && (
+            <div
+              style={{
+                position: 'absolute',
+                left: 10,
+                right: 10,
+                top: 10,
+                height: 6,
+                borderRadius: 99,
+                background: 'hsl(220 25% 10% / 0.75)',
+                overflow: 'hidden',
+                zIndex: 4,
+              }}
+            >
+              <div
+                style={{
+                  width: `${settleProgressPct}%`,
+                  height: '100%',
+                  background: 'var(--brass)',
+                  transition: 'width 0.18s linear',
+                }}
+              />
+            </div>
+          )}
+
           <div className="viewfinder-hud" role="status" aria-live="polite">
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <span
+              style={{
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
               {!catalog
                 ? 'Loading 5,580 EN/JP card variants…'
                 : !ocrReady
@@ -413,6 +623,7 @@ export function ScannerPanel(props: ScannerPanelProps) {
           </div>
         </div>
 
+        {/* Camera & Scan Pace Controls */}
         <div className="scanner-toolbar">
           <button
             id="btn-toggle-camera"
@@ -430,13 +641,14 @@ export function ScannerPanel(props: ScannerPanelProps) {
             className="btn btn-brass btn-grow"
             disabled={!cameraActive || busy || !ocrReady}
             onClick={() => {
-              lastScannedCodeRef.current = null;
+              lockedCardSignatureRef.current = null;
+              cooldownUntilRef.current = 0;
               const frame = captureLiveVideoToCanvas();
               if (frame) void runCanvasRecognition(frame, false);
             }}
           >
             <ScanLine size={15} />
-            Scan Card
+            Scan Now
           </button>
 
           {cameraActive && torchSupported && (
@@ -452,19 +664,11 @@ export function ScannerPanel(props: ScannerPanelProps) {
             </button>
           )}
 
-          {cameraActive && (
-            <button
-              id="btn-toggle-autoscan"
-              type="button"
-              className="btn btn-sm"
-              aria-pressed={autoScan}
-              onClick={() => setAutoScan((v) => !v)}
-            >
-              Auto: {autoScan ? 'ON' : 'OFF'}
-            </button>
-          )}
-
-          <label className="btn" htmlFor="input-upload-card" style={{ cursor: 'pointer' }}>
+          <label
+            className="btn"
+            htmlFor="input-upload-card"
+            style={{ cursor: 'pointer' }}
+          >
             <Upload size={15} />
             Photo
           </label>
@@ -479,6 +683,50 @@ export function ScannerPanel(props: ScannerPanelProps) {
               e.currentTarget.value = '';
             }}
           />
+        </div>
+
+        {/* Scan Hold Delay & 2-Frame Accuracy Controls */}
+        <div className="rules-grid">
+          <div className="form-field">
+            <label htmlFor="select-scan-delay">
+              <Timer size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+              Auto-Scan Steady Delay
+            </label>
+            <select
+              id="select-scan-delay"
+              className="select-control"
+              value={scanDelayMs}
+              onChange={(e) => {
+                setSettleProgressPct(0);
+                setScanDelayMs(Number(e.target.value));
+              }}
+            >
+              <option value={1200}>Fast (1.2s steady)</option>
+              <option value={2000}>Balanced (2.0s steady)</option>
+              <option value={2500}>Recommended (2.5s steady)</option>
+              <option value={3500}>Relaxed (3.5s steady)</option>
+              <option value={5000}>Slow / Careful (5.0s steady)</option>
+              <option value={0}>Manual Tap Only (Auto Off)</option>
+            </select>
+          </div>
+
+          <div className="form-field" style={{ justifyContent: 'flex-end' }}>
+            <label className="checkbox-row" htmlFor="chk-two-frame-consensus">
+              <span>
+                <ShieldCheck
+                  size={13}
+                  style={{ verticalAlign: 'text-bottom', marginRight: 4 }}
+                />
+                2-Frame Verify (Accuracy)
+              </span>
+              <input
+                id="chk-two-frame-consensus"
+                type="checkbox"
+                checked={twoFrameConsensus}
+                onChange={(e) => setTwoFrameConsensus(e.target.checked)}
+              />
+            </label>
+          </div>
         </div>
 
         {/* 12-Card Sample Test Deck */}
@@ -524,7 +772,7 @@ export function ScannerPanel(props: ScannerPanelProps) {
               type="search"
               className="input-control"
               style={{ paddingLeft: 30 }}
-              placeholder="Quick lookup / override (e.g. OP01-120, Shanks, DON)"
+              placeholder="Quick add / override (e.g. OP01-120, Shanks, DON)"
               value={manualQuery}
               onChange={(e) => setManualQuery(e.target.value)}
             />
@@ -558,28 +806,63 @@ export function ScannerPanel(props: ScannerPanelProps) {
         </div>
       </section>
 
-      {/* Active Match & Bin Callout Banner */}
+      {/* Active Match & Bin / Chaotic Bag Callout Banner */}
       {matchedCard && latestEntry && (
         <section
           id="match-result-banner"
           className="match-banner"
           aria-label="Sorted card result"
         >
-          <div
-            className={`bin-callout-ribbon${
-              bins.find((b) => b.binNumber === latestEntry.binNumber && b.count >= b.capacity)
-                ? ' is-full'
-                : ''
-            }`}
-          >
-            <div>
-              <div style={{ fontSize: 10.5, fontWeight: 800, letterSpacing: '0.08em' }}>
-                PLACE CARD IN CHUTE
+          {sortMode === 'chaotic' && latestEntry.bagId ? (
+            <div
+              className={`bin-callout-ribbon${openBagReachedTarget ? ' is-full' : ''}`}
+            >
+              <div>
+                <div style={{ fontSize: 10.5, fontWeight: 800, letterSpacing: '0.08em' }}>
+                  {openBagReachedTarget
+                    ? 'BAG TARGET REACHED — READY TO SEAL!'
+                    : 'CHAOTIC SORT — PACK INTO BAG'}
+                </div>
+                <div className="bin-callout-number">{latestEntry.bagId}</div>
               </div>
-              <div className="bin-callout-number">BIN {latestEntry.binNumber}</div>
+              <div className="bin-callout-label">
+                <div>Slot #{latestEntry.bagSlot ?? openBagCount}</div>
+                <div style={{ fontSize: 11.5, opacity: 0.9 }}>
+                  {openBagCount} / {openChaoticBag.targetSize} cards
+                </div>
+              </div>
             </div>
-            <div className="bin-callout-label">{latestEntry.binLabel}</div>
-          </div>
+          ) : (
+            <div
+              className={`bin-callout-ribbon${
+                bins.find(
+                  (b) => b.binNumber === latestEntry.binNumber && b.count >= b.capacity
+                )
+                  ? ' is-full'
+                  : ''
+              }`}
+            >
+              <div>
+                <div style={{ fontSize: 10.5, fontWeight: 800, letterSpacing: '0.08em' }}>
+                  PLACE CARD IN CHUTE
+                </div>
+                <div className="bin-callout-number">BIN {latestEntry.binNumber}</div>
+              </div>
+              <div className="bin-callout-label">{latestEntry.binLabel}</div>
+            </div>
+          )}
+
+          {sortMode === 'chaotic' && openBagCount > 0 && (
+            <button
+              id="btn-scanner-seal-bag"
+              type="button"
+              className="btn btn-brass"
+              onClick={props.onSealCurrentBag}
+            >
+              <PackageCheck size={15} />
+              Seal {openChaoticBag.bagId} ({openBagCount} cards) &amp; Start Next Bag
+            </button>
+          )}
 
           <div className="match-card-summary">
             <div className="card-art-frame">
@@ -720,41 +1003,46 @@ export function ScannerPanel(props: ScannerPanelProps) {
               id="btn-undo-last-scan"
               type="button"
               className="btn btn-sm"
-              onClick={props.onUndoLastScan}
+              onClick={() => {
+                lockedCardSignatureRef.current = null;
+                props.onUndoLastScan();
+              }}
             >
               <Undo2 size={14} />
               Undo Scan
             </button>
 
-            <div className="reroute-inline">
-              <select
-                id="select-reroute-bin"
-                aria-label="Re-route target bin"
-                className="select-control"
-                style={{ height: 32, fontSize: 12, width: 'auto' }}
-                value={effectiveRerouteBin}
-                onChange={(e) =>
-                  setRerouteSelection({
-                    entryId: latestEntry.entryId,
-                    bin: Number(e.target.value),
-                  })
-                }
-              >
-                {bins.map((b) => (
-                  <option key={b.binNumber} value={b.binNumber}>
-                    Bin {b.binNumber}: {b.shortTag}
-                  </option>
-                ))}
-              </select>
-              <button
-                id="btn-reroute-apply"
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void props.onRerouteLastScan(effectiveRerouteBin)}
-              >
-                Re-route
-              </button>
-            </div>
+            {sortMode !== 'chaotic' && (
+              <div className="reroute-inline">
+                <select
+                  id="select-reroute-bin"
+                  aria-label="Re-route target bin"
+                  className="select-control"
+                  style={{ height: 32, fontSize: 12, width: 'auto' }}
+                  value={effectiveRerouteBin}
+                  onChange={(e) =>
+                    setRerouteSelection({
+                      entryId: latestEntry.entryId,
+                      bin: Number(e.target.value),
+                    })
+                  }
+                >
+                  {bins.map((b) => (
+                    <option key={b.binNumber} value={b.binNumber}>
+                      Bin {b.binNumber}: {b.shortTag}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  id="btn-reroute-apply"
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void props.onRerouteLastScan(effectiveRerouteBin)}
+                >
+                  Re-route
+                </button>
+              </div>
+            )}
           </div>
         </section>
       )}
